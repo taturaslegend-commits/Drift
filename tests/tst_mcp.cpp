@@ -68,6 +68,7 @@
 #include "engine/packages/audio/AudioEffectCatalog.h"
 #include "engine/ml/audio/AstClassifier.h"
 #include "engine/ml/audio/ClapTagger.h"
+#include "engine/ml/speech/transcription/WhisperTranscriber.h"
 #include "engine/ml/vision/depth/DepthSidecar.h"
 #include "engine/packages/animations/AnimationCatalog.h"
 #include "engine/packages/effects/EffectCatalog.h"
@@ -198,6 +199,7 @@ private slots:
     void workspaceImportUrl();
     void workspaceFileUrl();
     void systemAddonRootMergesUnderUserRoot();
+    void whisperModelChoiceOverMcp();
     void authoredEffectLifecycle();
     void authoredEffectTimeHistory();
     void proceduralAuthoringLifecycle();
@@ -17122,6 +17124,68 @@ void McpTest::systemAddonRootMergesUnderUserRoot()
     const auto unredirect = qScopeGuard([] { drift::addon::setAddonsDir({}); });
     QVERIFY(!drift::addon::installedAddon(QStringLiteral("sys.only")));
     QCOMPARE(drift::addon::addonInstallDir(QStringLiteral("x")), QDir(target.path()).filePath(QStringLiteral("x")));
+}
+
+// The caption panel's model picker and set_whisper_model share one stored choice, and only an
+// installed Whisper model can be chosen.
+void McpTest::whisperModelChoiceOverMcp()
+{
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    drift::addon::setAddonsDir(root.path());
+    const QString saved = drift::WhisperTranscriber::preferredModel();
+    const auto restore = qScopeGuard([&] {
+        drift::WhisperTranscriber::setPreferredModel(saved);
+        drift::addon::setAddonsDir({});
+        drift::addon::reloadAddonRegistry();
+    });
+
+    // A model folder only needs its encoder graph on disk to be listed.
+    QJsonArray addons;
+    for (const QString &id : {QStringLiteral("whisper.small"), QStringLiteral("whisper.large-v3-turbo")}) {
+        const QString folder = QStringLiteral("models/") + QString(id).replace(QLatin1Char('.'), QLatin1Char('-'));
+        QVERIFY(QDir(root.path()).mkpath(id + QLatin1Char('/') + folder));
+        QFile encoder(QDir(root.path()).filePath(id + QLatin1Char('/') + folder + QStringLiteral("/encoder_model_fp16.onnx")));
+        QVERIFY(encoder.open(QIODevice::WriteOnly));
+        addons.append(QJsonObject{
+            {QStringLiteral("id"), id},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("name"), QStringLiteral("Auto Captions")},
+            {QStringLiteral("provides"), QJsonArray{QJsonObject{{QStringLiteral("kind"), QStringLiteral("whisper-model")},
+                                                                {QStringLiteral("root"), folder}}}},
+        });
+    }
+    QFile registry(QDir(root.path()).filePath(QStringLiteral("installed.json")));
+    QVERIFY(registry.open(QIODevice::WriteOnly));
+    QVERIFY(registry.write(QJsonDocument(QJsonObject{{QStringLiteral("schema"), 1}, {QStringLiteral("addons"), addons}}).toJson()) > 0);
+    registry.close();
+    drift::addon::reloadAddonRegistry();
+    drift::WhisperTranscriber::setPreferredModel({});
+
+    AssetLibrary library;
+    AppController state(&library);
+    drift::mcp::McpDispatcher dispatcher(&state);
+
+    // Nothing chosen yet: the first installed model is the one that runs.
+    QJsonObject list = dispatcher.applyOne(QStringLiteral("list_whisper_models"), {});
+    QVERIFY2(list.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(list).toJson()));
+    const QJsonArray models = list.value(QStringLiteral("models")).toArray();
+    QCOMPARE(models.size(), 2);
+    QCOMPARE(models.at(1).toObject().value(QStringLiteral("label")).toString(), QStringLiteral("Whisper large-v3-turbo"));
+    QCOMPARE(list.value(QStringLiteral("selected")).toString(), QStringLiteral("whisper.small"));
+
+    const QJsonObject set = dispatcher.applyOne(QStringLiteral("set_whisper_model"),
+                                                {{QStringLiteral("model"), QStringLiteral("whisper.large-v3-turbo")}});
+    QVERIFY2(set.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(set).toJson()));
+    QCOMPARE(state.preferences()->whisperModel(), QStringLiteral("whisper.large-v3-turbo"));
+    QCOMPARE(drift::WhisperTranscriber::preferredModel(), QStringLiteral("whisper.large-v3-turbo"));
+    list = dispatcher.applyOne(QStringLiteral("list_whisper_models"), {});
+    QCOMPARE(list.value(QStringLiteral("selected")).toString(), QStringLiteral("whisper.large-v3-turbo"));
+
+    const QJsonObject missing = dispatcher.applyOne(QStringLiteral("set_whisper_model"),
+                                                    {{QStringLiteral("model"), QStringLiteral("whisper.medium")}});
+    QCOMPARE(missing.value(QStringLiteral("error")).toString(), QStringLiteral("not_found"));
+    QCOMPARE(state.preferences()->whisperModel(), QStringLiteral("whisper.large-v3-turbo"));
 }
 
 void McpTest::exportChaptersReturnsFormatsAndWritesFile()

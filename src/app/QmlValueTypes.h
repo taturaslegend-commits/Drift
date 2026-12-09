@@ -1223,6 +1223,13 @@ struct UiLanguageQml
     QML_VALUE_TYPE(uiLanguage)
 };
 
+struct WhisperModelViewQml
+{
+    Q_GADGET
+    QML_FOREIGN(drift::WhisperModelView)
+    QML_VALUE_TYPE(whisperModelView)
+};
+
 struct AssetViewQml
 {
     Q_GADGET

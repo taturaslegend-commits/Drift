@@ -20,6 +20,18 @@ public:
     bool operator==(const UiLanguage &) const = default;
 };
 
+// One installed Whisper model in the caption model picker. id is the addon id.
+struct WhisperModelView
+{
+    Q_GADGET
+    Q_PROPERTY(QString id MEMBER id FINAL)
+    Q_PROPERTY(QString label MEMBER label FINAL)
+public:
+    QString id;
+    QString label;
+    bool operator==(const WhisperModelView &) const = default;
+};
+
 } // namespace drift
 
 // App-wide QSettings preferences and persisted UI layout. Reached from QML as
@@ -176,6 +188,10 @@ class PreferencesController : public QObject
     Q_PROPERTY(QString uiLanguage READ uiLanguage WRITE setUiLanguage NOTIFY uiLanguageChanged FINAL)
     Q_PROPERTY(QList<drift::UiLanguage> uiLanguages READ uiLanguages NOTIFY uiLanguageChanged FINAL)
     Q_PROPERTY(bool needsUiLanguagePrompt READ needsUiLanguagePrompt NOTIFY uiLanguageChanged FINAL)
+    // Speech recognition model for captions and transcripts: the addon id of an installed Whisper
+    // model. Reads as the model that will actually run, so the first installed one until the user
+    // picks. Stored by WhisperTranscriber (QSettings "whisper/model"), which reads it at load time.
+    Q_PROPERTY(QString whisperModel READ whisperModel WRITE setWhisperModel NOTIFY whisperModelChanged FINAL)
     // QSettings("ui/scale"), 0.75, 0.8, 0.9, then 1.0..2.0 in 0.25 steps. Extra scale on top of
     // the OS display scale, except where applyStoredUiScale is given the OS scale (Windows): there
     // it is the absolute size, 1.0 being 96 DPI. Applied as QT_SCALE_FACTOR before QApplication;
@@ -377,6 +393,11 @@ public:
     QList<drift::UiLanguage> uiLanguages() const;
     bool needsUiLanguagePrompt() const { return m_needsUiLanguagePrompt; }
     void setUiLanguage(const QString &language);
+    QString whisperModel() const;
+    // Ignores an id that is not installed.
+    void setWhisperModel(const QString &addonId);
+    // Re-read on every call: models come and go with addon installs.
+    Q_INVOKABLE QList<drift::WhisperModelView> whisperModels() const;
     // First-launch chooser: persist the pick and never ask again. Settings uses setUiLanguage.
     Q_INVOKABLE void chooseUiLanguage(const QString &code);
     double uiScale() const { return m_uiScale; }
@@ -470,6 +491,7 @@ signals:
     void cacheSizeChanged();
     void cacheLocationChanged();
     void uiLanguageChanged();
+    void whisperModelChanged();
     void quickSetupCompleted();
     void uiScaleChanged();
     void interfaceShellChanged();

@@ -3210,6 +3210,26 @@ QJsonObject McpDispatcher::applyOneExtended(const QString &tool, const QJsonObje
         return ok({{QStringLiteral("languages"), languages}});
     }
 
+    if (tool == QLatin1String("list_whisper_models")) {
+        PreferencesController *preferences = m_controller->preferences();
+        QJsonArray models;
+        for (const drift::WhisperModelView &model : preferences->whisperModels())
+            models.append(QJsonObject{{QStringLiteral("id"), model.id}, {QStringLiteral("label"), model.label}});
+        return ok({{QStringLiteral("models"), models},
+                   {QStringLiteral("selected"), preferences->whisperModel()}});
+    }
+
+    if (tool == QLatin1String("set_whisper_model")) {
+        PreferencesController *preferences = m_controller->preferences();
+        const QString model = argString(args, QStringLiteral("model"));
+        if (model.isEmpty())
+            return err("bad_args", QStringLiteral("model is required; see list_whisper_models"));
+        preferences->setWhisperModel(model);
+        if (preferences->whisperModel() != model)
+            return err("not_found", QStringLiteral("No installed Whisper model %1; see list_whisper_models").arg(model));
+        return ok({{QStringLiteral("selected"), model}});
+    }
+
     if (tool == QLatin1String("generate_subtitles")) {
         const QString language = args.value(QStringLiteral("language")).toString();
         const int maxWords =

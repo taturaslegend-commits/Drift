@@ -1971,6 +1971,8 @@ QStringList undoExemptOps()
         QStringLiteral("sfx_generate"),        QStringLiteral("local_tts_status"),
         QStringLiteral("add_voice"),           QStringLiteral("rename_voice"),
         QStringLiteral("remove_voice"),        QStringLiteral("voiceover_from_subtitles"),
+        // An app preference, not part of the project.
+        QStringLiteral("set_whisper_model"),
         // Saved with the project but kept out of undo, as the panel keeps it.
         QStringLiteral("set_teleprompter"),
         // Preset stores live on disk, outside the project and its history.

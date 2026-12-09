@@ -1143,6 +1143,16 @@
         { "list_whisper_languages", "subtitles", "Pick a language id before generate_subtitles",
           "Returns {languages:[{id, label}]}. Pass an id as generate_subtitles.language.",
           objectSchema({}), true, false, true },
+        { "list_whisper_models", "subtitles", "See which speech model captions use",
+          "Returns {models:[{id, label}], selected}: the installed Whisper models and the one "
+          "generate_subtitles and local transcribe run. Large models (large-v3-turbo) are far more "
+          "accurate outside English and slower; install one with install_addon. Change with set_whisper_model.",
+          objectSchema({}), true, false, true },
+        { "set_whisper_model", "subtitles", "Choose the speech model for captions",
+          "Use this installed Whisper model for generate_subtitles and local transcribe from now on; "
+          "remembered across launches, like the caption panel's model picker. Returns {selected}.",
+          objectSchema({{QStringLiteral("model"), stringProp(QStringLiteral("Model id from list_whisper_models"))}},
+                       {QStringLiteral("model")}), false, false, true },
         { "generate_subtitles", "subtitles", "Auto transcribe, including word-by-word captions",
           "Transcribe audio with Whisper into a new subtitle clip. Sources: clips (several UUIDs), "
           "else track+start+end (every video/audio clip on that track in the range), else one clip "

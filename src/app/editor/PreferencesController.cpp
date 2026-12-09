@@ -5,6 +5,7 @@
 #include "engine/encode/proxies/ProxyLocation.h"
 #include "engine/encode/proxies/ProxyNaming.h"
 #include "engine/encode/proxies/ReverseProxyCache.h"
+#include "engine/ml/speech/transcription/WhisperTranscriber.h"
 #include "engine/EngineTuning.h"
 
 #include "engine/gpu/device/GpuPreference.h"
@@ -46,6 +47,7 @@
 #include <QJniObject>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -1338,6 +1340,37 @@ QList<drift::UiLanguage> PreferencesController::uiLanguages() const
     for (const QString &code : codes)
         languages.append(drift::UiLanguage{.id = code, .label = languageLabel(code)});
     return languages;
+}
+
+QList<drift::WhisperModelView> PreferencesController::whisperModels() const
+{
+    QList<drift::WhisperModelView> out;
+    for (const drift::WhisperModelInfo &model : drift::WhisperTranscriber::installedModels())
+        out.append(drift::WhisperModelView{.id = model.id, .label = model.label});
+    return out;
+}
+
+QString PreferencesController::whisperModel() const
+{
+    const QList<drift::WhisperModelInfo> models = drift::WhisperTranscriber::installedModels();
+    const QString chosen = drift::WhisperTranscriber::preferredModel();
+    for (const drift::WhisperModelInfo &model : models) {
+        if (model.id == chosen)
+            return chosen;
+    }
+    return models.isEmpty() ? QString() : models.first().id;
+}
+
+void PreferencesController::setWhisperModel(const QString &addonId)
+{
+    if (addonId == whisperModel())
+        return;
+    const QList<drift::WhisperModelInfo> models = drift::WhisperTranscriber::installedModels();
+    if (std::none_of(models.cbegin(), models.cend(),
+                     [&addonId](const drift::WhisperModelInfo &model) { return model.id == addonId; }))
+        return;
+    drift::WhisperTranscriber::setPreferredModel(addonId);
+    emit whisperModelChanged();
 }
 
 void PreferencesController::setUiLanguage(const QString &language)
