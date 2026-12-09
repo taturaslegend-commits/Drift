@@ -1,6 +1,7 @@
 #include "engine/ml/speech/transcription/WhisperTranscriber.h"
 
 #include "engine/ml/speech/transcription/WhisperTokenizer.h"
+#include "engine/addons/AddonRegistry.h"
 #include "engine/addons/PackageSearchPaths.h"
 #include "engine/ml/runtime/OrtRuntime.h"
 #include "core/base/Time.h"
@@ -9,12 +10,14 @@
 #include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QThread>
 #include <QVariantMap>
 
@@ -38,22 +41,15 @@ namespace drift {
 
 namespace {
 
-// Whisper-small feature-extractor constants.
+// Feature-extractor constants shared by every Whisper size. The mel band count is not: small
+// uses 80, large-v3 and its turbo 128 (num_mel_bins in config.json).
 constexpr int kSampleRate = 16000;
 constexpr int kNFft = 400;
 constexpr int kHop = 160;
-constexpr int kNMel = 80;
 constexpr int kNBins = kNFft / 2 + 1; // 201
 constexpr int kChunkSamples = 30 * kSampleRate; // 480000
 constexpr int kNFrames = 3000;
 
-// Token ids (from generation_config.json).
-constexpr int kVocab = 51865;
-constexpr int kSotToken = 50258;        // <|startoftranscript|>
-constexpr int kEosToken = 50257;        // <|endoftext|>
-constexpr int kTranscribeToken = 50359; // <|transcribe|>
-constexpr int kNoTimestampsToken = 50363;
-constexpr int kTimestampBegin = 50364; // <|0.00|>
 constexpr int kMaxDecodeTokens = 224;  // per 30s window
 constexpr double kCompressionRatioThreshold = 2.4; // openai-whisper default
 constexpr int kMaxConsecutiveRepeat = 8;
@@ -88,14 +84,14 @@ double melToHertz(double mel)
 }
 
 // Slaney-normalized mel filterbank matching transformers.WhisperFeatureExtractor.
-// Returns filters[kNMel][kNBins].
-std::vector<std::vector<float>> buildMelFilters()
+// Returns filters[nMel][kNBins].
+std::vector<std::vector<float>> buildMelFilters(int nMel)
 {
-    std::vector<double> filterFreqs(kNMel + 2);
+    std::vector<double> filterFreqs(nMel + 2);
     const double melMin = hertzToMel(0.0);
     const double melMax = hertzToMel(8000.0);
-    for (int i = 0; i < kNMel + 2; ++i) {
-        const double mel = melMin + (melMax - melMin) * i / (kNMel + 1);
+    for (int i = 0; i < nMel + 2; ++i) {
+        const double mel = melMin + (melMax - melMin) * i / (nMel + 1);
         filterFreqs[i] = melToHertz(mel);
     }
 
@@ -103,8 +99,8 @@ std::vector<std::vector<float>> buildMelFilters()
     for (int k = 0; k < kNBins; ++k)
         fftFreqs[k] = static_cast<double>(k) * (kSampleRate / 2.0) / (kNBins - 1);
 
-    std::vector<std::vector<float>> filters(kNMel, std::vector<float>(kNBins, 0.0f));
-    for (int m = 0; m < kNMel; ++m) {
+    std::vector<std::vector<float>> filters(nMel, std::vector<float>(kNBins, 0.0f));
+    for (int m = 0; m < nMel; ++m) {
         const double left = filterFreqs[m];
         const double center = filterFreqs[m + 1];
         const double right = filterFreqs[m + 2];
@@ -135,19 +131,6 @@ QString languageDisplayName(const QString &code)
     return code;
 }
 
-QString resolveWhisperModelDir()
-{
-    const QStringList roots =
-        PackageSearchPaths::defaultSearchPaths(QStringLiteral("DRIFT_WHISPER_MODEL_DIR"),
-                                               QStringLiteral("models/whisper-small"),
-                                               QStringLiteral("whisper-model"));
-    for (const QString &root : roots) {
-        if (QFile::exists(QDir(root).filePath(QStringLiteral("encoder_model_fp16.onnx"))))
-            return root;
-    }
-    return {};
-}
-
 // Parse "<|en|>" -> "en" from generation_config lang_to_id keys.
 QString languageCodeFromTokenName(const QString &tokenName)
 {
@@ -155,6 +138,55 @@ QString languageCodeFromTokenName(const QString &tokenName)
     if (code.startsWith(QLatin1String("<|")) && code.endsWith(QLatin1String("|>")))
         code = code.mid(2, code.size() - 4);
     return code;
+}
+
+bool hasWhisperModel(const QString &root)
+{
+    return QFile::exists(QDir(root).filePath(QStringLiteral("encoder_model_fp16.onnx")));
+}
+
+QString resolveWhisperModelDir()
+{
+    // DRIFT_WHISPER_MODEL_DIR still beats the choice: it is how a model under test is pointed at.
+    if (qEnvironmentVariableIsEmpty("DRIFT_WHISPER_MODEL_DIR")) {
+        const QString chosen = WhisperTranscriber::preferredModel();
+        for (const WhisperModelInfo &model : WhisperTranscriber::installedModels()) {
+            if (model.id == chosen)
+                return model.dir;
+        }
+    }
+    const QStringList roots =
+        PackageSearchPaths::defaultSearchPaths(QStringLiteral("DRIFT_WHISPER_MODEL_DIR"),
+                                               QStringLiteral("models/whisper-small"),
+                                               QStringLiteral("whisper-model"));
+    for (const QString &root : roots) {
+        if (hasWhisperModel(root))
+            return root;
+    }
+    return {};
+}
+
+QJsonObject readJsonObject(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
+}
+
+// lang_to_id from generation_config.json: "en" -> token id. Large-v3 adds Cantonese to small's 99.
+QHash<QString, int> languageMap(const QJsonObject &generationConfig)
+{
+    const QJsonObject langs = generationConfig.value(QStringLiteral("lang_to_id")).toObject();
+    QHash<QString, int> out;
+    out.reserve(langs.size());
+    for (auto it = langs.constBegin(); it != langs.constEnd(); ++it) {
+        const int id = it.value().toInt(-1);
+        const QString code = languageCodeFromTokenName(it.key());
+        if (id >= 0 && !code.isEmpty())
+            out.insert(code, id);
+    }
+    return out;
 }
 
 // Same metric openai-whisper uses to detect "aaaa…" / "අපි අපි අපි…" collapse.
@@ -194,13 +226,14 @@ bool isDegenerateTranscript(const QString &text)
 }
 
 // Count <|start|> text <|end|> pairs that would become real cues (matches the segmenter).
-int countClosedSegments(const std::vector<int> &generated, const WhisperTokenizer &tokenizer)
+int countClosedSegments(const std::vector<int> &generated, const WhisperTokenizer &tokenizer,
+                        int timestampBegin, int eosToken)
 {
     int closed = 0;
     bool open = false;
     std::vector<int> textTokens;
     for (const int tok : generated) {
-        if (tok >= kTimestampBegin) {
+        if (tok >= timestampBegin) {
             if (open && !textTokens.empty()) {
                 const QString text = tokenizer.decode(textTokens).trimmed();
                 if (!text.isEmpty() && !isDegenerateTranscript(text))
@@ -208,7 +241,7 @@ int countClosedSegments(const std::vector<int> &generated, const WhisperTokenize
             }
             textTokens.clear();
             open = true; // end of one segment is start of the next
-        } else if (tok != kEosToken && tok < WhisperTokenizer::kTextTokenLimit) {
+        } else if (tok != eosToken && tok < WhisperTokenizer::kTextTokenLimit) {
             textTokens.push_back(tok);
         }
     }
@@ -257,6 +290,17 @@ struct WhisperTranscriber::Impl
     std::vector<std::string> decInNames, decOutNames;
     std::vector<std::string> decpInNames, decpOutNames;
 
+    // From the model's config.json / generation_config.json: the sizes and special token ids
+    // move between Whisper versions (large-v3 grew the vocabulary by one, shifting every id
+    // from <|transcribe|> on).
+    int nMel = 0;
+    int vocab = 0;
+    int sotToken = 0;        // <|startoftranscript|>
+    int eosToken = 0;        // <|endoftext|>
+    int transcribeToken = 0; // <|transcribe|>
+    int noTimestampsToken = 0;
+    int timestampBegin = 0;  // <|0.00|>
+
     WhisperTokenizer tokenizer;
     std::vector<std::vector<float>> melFilters;
     std::vector<float> hann;
@@ -281,10 +325,11 @@ struct WhisperTranscriber::Impl
         av_free(fftOut);
     }
 
-    bool ensureLanguageMap();
     bool ensureLoaded();
+    bool loadModelConfig();
+    void reset();
     std::vector<std::string> names(Ort::Session &s, bool inputs);
-    std::vector<float> logMel(const float *pcm, int count); // returns [kNMel*kNFrames]
+    std::vector<float> logMel(const float *pcm, int count); // returns [nMel*kNFrames]
     Ort::Value runEncoder(const std::vector<float> &mel);
 
     // Apply openai-whisper ApplyTimestampRules + suppress masks into a mutable logits copy,
@@ -301,26 +346,26 @@ struct WhisperTranscriber::Impl
 int WhisperTranscriber::Impl::sampleToken(const float *logits, const std::vector<int> &generated,
                                           int minTimestamp, bool firstStep, float temperature)
 {
-    std::vector<float> scores(static_cast<size_t>(kVocab));
-    std::memcpy(scores.data(), logits, sizeof(float) * static_cast<size_t>(kVocab));
+    std::vector<float> scores(static_cast<size_t>(vocab));
+    std::memcpy(scores.data(), logits, sizeof(float) * static_cast<size_t>(vocab));
 
     constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 
-    for (int v = 0; v < kVocab; ++v) {
+    for (int v = 0; v < vocab; ++v) {
         if (suppressMask[v])
             scores[static_cast<size_t>(v)] = kNegInf;
     }
 
     // Timestamps must not go backward (and segments must have nonzero length).
-    for (int v = kTimestampBegin; v < minTimestamp && v < kVocab; ++v)
+    for (int v = timestampBegin; v < minTimestamp && v < vocab; ++v)
         scores[static_cast<size_t>(v)] = kNegInf;
 
     // openai-whisper ApplyTimestampRules: first sampled token must be a timestamp.
     if (firstStep) {
-        for (int v = 0; v < kTimestampBegin; ++v)
+        for (int v = 0; v < timestampBegin; ++v)
             scores[static_cast<size_t>(v)] = kNegInf;
         for (const int t : beginSuppress) {
-            if (t >= 0 && t < kVocab)
+            if (t >= 0 && t < vocab)
                 scores[static_cast<size_t>(t)] = kNegInf;
         }
     }
@@ -330,15 +375,15 @@ int WhisperTranscriber::Impl::sampleToken(const float *logits, const std::vector
     // After text then timestamp (segment end): next must be timestamp/EOS (not text).
     if (!generated.empty()) {
         const int last = generated.back();
-        const bool lastWasTs = last >= kTimestampBegin;
+        const bool lastWasTs = last >= timestampBegin;
         const bool penultimateWasTs =
-            generated.size() < 2 || generated[generated.size() - 2] >= kTimestampBegin;
+            generated.size() < 2 || generated[generated.size() - 2] >= timestampBegin;
         if (lastWasTs) {
             if (penultimateWasTs) {
-                for (int v = kTimestampBegin; v < kVocab; ++v)
+                for (int v = timestampBegin; v < vocab; ++v)
                     scores[static_cast<size_t>(v)] = kNegInf;
             } else {
-                for (int v = 0; v < kEosToken; ++v)
+                for (int v = 0; v < eosToken; ++v)
                     scores[static_cast<size_t>(v)] = kNegInf;
             }
         }
@@ -348,33 +393,33 @@ int WhisperTranscriber::Impl::sampleToken(const float *logits, const std::vector
     // Uses log-sum-exp over timestamp logits vs max text logit (same as Whisper).
     {
         float maxAll = kNegInf;
-        for (int v = 0; v < kVocab; ++v)
+        for (int v = 0; v < vocab; ++v)
             maxAll = std::max(maxAll, scores[static_cast<size_t>(v)]);
         if (std::isfinite(maxAll)) {
             double tsSum = 0.0;
             float maxText = kNegInf;
-            for (int v = 0; v < kTimestampBegin; ++v) {
+            for (int v = 0; v < timestampBegin; ++v) {
                 const float s = scores[static_cast<size_t>(v)];
                 if (s > maxText)
                     maxText = s;
             }
-            for (int v = kTimestampBegin; v < kVocab; ++v) {
+            for (int v = timestampBegin; v < vocab; ++v) {
                 const float s = scores[static_cast<size_t>(v)];
                 if (std::isfinite(s))
                     tsSum += std::exp(static_cast<double>(s - maxAll));
             }
             const float tsLogprob = maxAll + static_cast<float>(std::log(std::max(tsSum, 1e-30)));
             if (tsLogprob > maxText) {
-                for (int v = 0; v < kTimestampBegin; ++v)
+                for (int v = 0; v < timestampBegin; ++v)
                     scores[static_cast<size_t>(v)] = kNegInf;
             }
         }
     }
 
     if (temperature <= 0.0f) {
-        int best = kEosToken;
+        int best = eosToken;
         float bestVal = kNegInf;
-        for (int v = 0; v < kVocab; ++v) {
+        for (int v = 0; v < vocab; ++v) {
             const float s = scores[static_cast<size_t>(v)];
             if (s > bestVal) {
                 bestVal = s;
@@ -386,14 +431,14 @@ int WhisperTranscriber::Impl::sampleToken(const float *logits, const std::vector
 
     // Temperature sample over finite logits.
     float maxScore = kNegInf;
-    for (int v = 0; v < kVocab; ++v)
+    for (int v = 0; v < vocab; ++v)
         maxScore = std::max(maxScore, scores[static_cast<size_t>(v)]);
     if (!std::isfinite(maxScore))
-        return kEosToken;
+        return eosToken;
 
-    std::vector<double> probs(static_cast<size_t>(kVocab), 0.0);
+    std::vector<double> probs(static_cast<size_t>(vocab), 0.0);
     double total = 0.0;
-    for (int v = 0; v < kVocab; ++v) {
+    for (int v = 0; v < vocab; ++v) {
         const float s = scores[static_cast<size_t>(v)];
         if (!std::isfinite(s))
             continue;
@@ -402,16 +447,16 @@ int WhisperTranscriber::Impl::sampleToken(const float *logits, const std::vector
         total += p;
     }
     if (total <= 0.0)
-        return kEosToken;
+        return eosToken;
 
     std::uniform_real_distribution<double> dist(0.0, total);
     double draw = dist(rng);
-    for (int v = 0; v < kVocab; ++v) {
+    for (int v = 0; v < vocab; ++v) {
         draw -= probs[static_cast<size_t>(v)];
         if (draw <= 0.0)
             return v;
     }
-    return kEosToken;
+    return eosToken;
 }
 
 std::vector<int> WhisperTranscriber::Impl::decodeWindow(
@@ -428,8 +473,8 @@ std::vector<int> WhisperTranscriber::Impl::decodeWindow(
         }
         std::unordered_map<std::string, Ort::Value> pastKV;
         std::vector<int> generated;
-        int minTimestamp = kTimestampBegin;
-        int nextToken = kEosToken;
+        int minTimestamp = timestampBegin;
+        int nextToken = eosToken;
         int repeatCount = 0;
         int lastTextToken = -1;
 
@@ -448,7 +493,7 @@ std::vector<int> WhisperTranscriber::Impl::decodeWindow(
 
             const float *logits = outs[0].GetTensorMutableData<float>();
             const int last = static_cast<int>(prompt.size()) - 1;
-            nextToken = sampleToken(logits + static_cast<size_t>(last) * kVocab, generated,
+            nextToken = sampleToken(logits + static_cast<size_t>(last) * vocab, generated,
                                     minTimestamp, true, temperature);
 
             for (size_t i = 1; i < decOutNames.size(); ++i)
@@ -458,17 +503,17 @@ std::vector<int> WhisperTranscriber::Impl::decodeWindow(
         int cachePos = static_cast<int>(prompt.size());
 
         for (int step = 0; step < kMaxDecodeTokens; ++step) {
-            if (nextToken == kEosToken)
+            if (nextToken == eosToken)
                 break;
 
-            if (nextToken >= kTimestampBegin) {
+            if (nextToken >= timestampBegin) {
                 // After a segment-end timestamp (text then ts), next start must be strictly later.
                 const bool closing =
-                    !generated.empty() && generated.back() < kTimestampBegin;
+                    !generated.empty() && generated.back() < timestampBegin;
                 minTimestamp = closing ? nextToken + 1 : nextToken;
                 repeatCount = 0;
                 lastTextToken = -1;
-            } else if (nextToken < kTimestampBegin) {
+            } else if (nextToken < timestampBegin) {
                 if (nextToken == lastTextToken) {
                     ++repeatCount;
                     if (repeatCount >= kMaxConsecutiveRepeat)
@@ -524,7 +569,7 @@ std::vector<int> WhisperTranscriber::Impl::decodeWindow(
                 textOnly.push_back(tok);
         }
         const QString text = tokenizer.decode(textOnly).trimmed();
-        const int closed = countClosedSegments(generated, tokenizer);
+        const int closed = countClosedSegments(generated, tokenizer, timestampBegin, eosToken);
         if (closed > bestClosed) {
             bestClosed = closed;
             bestGenerated = generated;
@@ -562,51 +607,84 @@ std::vector<std::string> WhisperTranscriber::Impl::names(Ort::Session &s, bool i
     return out;
 }
 
-bool WhisperTranscriber::Impl::ensureLanguageMap()
+bool WhisperTranscriber::Impl::loadModelConfig()
 {
-    if (!languageByCode.isEmpty())
-        return true;
-
-    if (modelDir.isEmpty())
-        modelDir = resolveWhisperModelDir();
-    if (modelDir.isEmpty())
+    const QDir dir(modelDir);
+    const QJsonObject config = readJsonObject(dir.filePath(QStringLiteral("config.json")));
+    const QJsonObject generation = readJsonObject(dir.filePath(QStringLiteral("generation_config.json")));
+    nMel = config.value(QStringLiteral("num_mel_bins")).toInt();
+    vocab = config.value(QStringLiteral("vocab_size")).toInt();
+    sotToken = generation.value(QStringLiteral("decoder_start_token_id")).toInt(-1);
+    eosToken = generation.value(QStringLiteral("eos_token_id")).toInt(-1);
+    transcribeToken = generation.value(QStringLiteral("task_to_id")).toObject()
+                          .value(QStringLiteral("transcribe")).toInt(-1);
+    noTimestampsToken = generation.value(QStringLiteral("no_timestamps_token_id")).toInt(-1);
+    // The 1501 timestamp tokens <|0.00|>..<|30.00|> follow <|notimestamps|> directly.
+    timestampBegin = noTimestampsToken + 1;
+    if (nMel <= 0 || vocab <= timestampBegin || sotToken < 0 || eosToken < 0 || transcribeToken < 0
+        || noTimestampsToken < 0) {
+        error = QStringLiteral("Whisper model settings are missing or invalid (config.json, "
+                               "generation_config.json).");
         return false;
+    }
 
-    QFile gc(QDir(modelDir).filePath(QStringLiteral("generation_config.json")));
-    if (!gc.open(QIODevice::ReadOnly))
+    suppressMask.assign(vocab, 0);
+    suppressMask[noTimestampsToken] = 1; // always emit timestamps
+    for (const QJsonValue v : generation.value(QStringLiteral("suppress_tokens")).toArray()) {
+        const int t = v.toInt(-1);
+        if (t >= 0 && t < vocab)
+            suppressMask[t] = 1;
+    }
+    for (const QJsonValue v : generation.value(QStringLiteral("begin_suppress_tokens")).toArray()) {
+        const int t = v.toInt(-1);
+        if (t >= 0 && t < vocab)
+            beginSuppress.push_back(t);
+    }
+
+    languageByCode = languageMap(generation);
+    languageTokenIds.assign(languageByCode.cbegin(), languageByCode.cend());
+    if (languageByCode.isEmpty()) {
+        error = QStringLiteral("Failed to load Whisper language map (generation_config.json).");
         return false;
+    }
+    return true;
+}
 
-    const QJsonObject obj = QJsonDocument::fromJson(gc.readAll()).object();
-    const QJsonObject langs = obj.value(QStringLiteral("lang_to_id")).toObject();
+void WhisperTranscriber::Impl::reset()
+{
+    encoder.reset();
+    decoder.reset();
+    decoderPast.reset();
+    // ensureLoaded() rebuilds these; leave nothing for it to leak or append to twice.
+    if (tx)
+        av_tx_uninit(&tx);
+    av_freep(&fftIn);
+    av_freep(&fftOut);
+    beginSuppress.clear();
     languageByCode.clear();
     languageTokenIds.clear();
-    languageByCode.reserve(langs.size());
-    languageTokenIds.reserve(static_cast<size_t>(langs.size()));
-    for (auto it = langs.constBegin(); it != langs.constEnd(); ++it) {
-        const int id = it.value().toInt(-1);
-        if (id < 0)
-            continue;
-        const QString code = languageCodeFromTokenName(it.key());
-        if (code.isEmpty())
-            continue;
-        languageByCode.insert(code, id);
-        languageTokenIds.push_back(id);
-    }
-    return !languageByCode.isEmpty();
+    loaded = false;
+    loadAttempted = false;
 }
 
 bool WhisperTranscriber::Impl::ensureLoaded()
 {
-    if (loadAttempted)
+    // Resolved on every call so a model picked (or installed) since the last run is used
+    // without a restart; a different folder than the loaded one means load afresh.
+    const QString dir = resolveWhisperModelDir();
+    if (loadAttempted && dir == modelDir)
         return loaded;
+    reset();
     loadAttempted = true;
 
-    modelDir = resolveWhisperModelDir();
+    modelDir = dir;
     if (modelDir.isEmpty()) {
         error = QStringLiteral("Whisper model not found. Place it in models/whisper-small "
                                "or set DRIFT_WHISPER_MODEL_DIR.");
         return false;
     }
+    if (!loadModelConfig())
+        return false;
     if (const auto rt = ort::ensureLoaded(); !rt) {
         error = rt.error();
         return false;
@@ -619,14 +697,14 @@ bool WhisperTranscriber::Impl::ensureLoaded()
         // fp16 graph fusions (SimplifiedLayerNormFusion) crash on load; disable them.
         opts.SetGraphOptimizationLevel(ORT_DISABLE_ALL);
 
-        const QDir dir(modelDir);
+        const QDir modelFolder(modelDir);
         encoder = std::make_unique<Ort::Session>(
-            ortEnv, ortPath(dir.filePath(QStringLiteral("encoder_model_fp16.onnx"))).c_str(), opts);
+            ortEnv, ortPath(modelFolder.filePath(QStringLiteral("encoder_model_fp16.onnx"))).c_str(), opts);
         decoder = std::make_unique<Ort::Session>(
-            ortEnv, ortPath(dir.filePath(QStringLiteral("decoder_model_fp16.onnx"))).c_str(), opts);
+            ortEnv, ortPath(modelFolder.filePath(QStringLiteral("decoder_model_fp16.onnx"))).c_str(), opts);
         decoderPast = std::make_unique<Ort::Session>(
             ortEnv,
-            ortPath(dir.filePath(QStringLiteral("decoder_with_past_model_fp16.onnx"))).c_str(),
+            ortPath(modelFolder.filePath(QStringLiteral("decoder_with_past_model_fp16.onnx"))).c_str(),
             opts);
 
         encInNames = names(*encoder, true);
@@ -645,29 +723,7 @@ bool WhisperTranscriber::Impl::ensureLoaded()
         return false;
     }
 
-    // Parse generation_config.json for suppression + language tokens.
-    suppressMask.assign(kVocab, 0);
-    suppressMask[kNoTimestampsToken] = 1; // always emit timestamps
-    QFile gc(QDir(modelDir).filePath(QStringLiteral("generation_config.json")));
-    if (gc.open(QIODevice::ReadOnly)) {
-        const QJsonObject obj = QJsonDocument::fromJson(gc.readAll()).object();
-        for (const QJsonValue v : obj.value(QStringLiteral("suppress_tokens")).toArray()) {
-            const int t = v.toInt(-1);
-            if (t >= 0 && t < kVocab)
-                suppressMask[t] = 1;
-        }
-        for (const QJsonValue v : obj.value(QStringLiteral("begin_suppress_tokens")).toArray()) {
-            const int t = v.toInt(-1);
-            if (t >= 0 && t < kVocab)
-                beginSuppress.push_back(t);
-        }
-    }
-    if (!ensureLanguageMap()) {
-        error = QStringLiteral("Failed to load Whisper language map (generation_config.json).");
-        return false;
-    }
-
-    melFilters = buildMelFilters();
+    melFilters = buildMelFilters(nMel);
     hann.resize(kNFft);
     for (int n = 0; n < kNFft; ++n)
         hann[n] = 0.5f * (1.0f - std::cos(2.0 * M_PI * n / kNFft)); // periodic Hann
@@ -698,7 +754,7 @@ std::vector<float> WhisperTranscriber::Impl::logMel(const float *pcm, int count)
         padded[pad + n - 1 + k] = pcm[n - 1 - k];
 
     auto *cout = static_cast<float *>(fftOut); // interleaved re,im
-    std::vector<float> mel(kNMel * kNFrames, 0.0f);
+    std::vector<float> mel(static_cast<size_t>(nMel) * kNFrames, 0.0f);
     float logMax = -1e30f;
 
     for (int t = 0; t < kNFrames; ++t) {
@@ -707,7 +763,7 @@ std::vector<float> WhisperTranscriber::Impl::logMel(const float *pcm, int count)
             fftIn[i] = padded[start + i] * hann[i];
         txFn(tx, cout, fftIn, sizeof(float));
 
-        for (int m = 0; m < kNMel; ++m) {
+        for (int m = 0; m < nMel; ++m) {
             const std::vector<float> &fil = melFilters[m];
             float acc = 0.0f;
             for (int k = 0; k < kNBins; ++k) {
@@ -729,7 +785,7 @@ std::vector<float> WhisperTranscriber::Impl::logMel(const float *pcm, int count)
 
 Ort::Value WhisperTranscriber::Impl::runEncoder(const std::vector<float> &mel)
 {
-    const int64_t shape[3] = {1, kNMel, kNFrames};
+    const int64_t shape[3] = {1, nMel, kNFrames};
     Ort::Value in = Ort::Value::CreateTensor<float>(ort::cpuMemory(), const_cast<float *>(mel.data()),
                                                     mel.size(), shape, 3);
     const char *inName = encInNames[0].c_str();
@@ -754,6 +810,39 @@ bool WhisperTranscriber::modelPresent()
     return !resolveWhisperModelDir().isEmpty();
 }
 
+QList<WhisperModelInfo> WhisperTranscriber::installedModels()
+{
+    QList<WhisperModelInfo> out;
+    for (const addon::InstalledAddon &addon : addon::installedAddons()) {
+        for (const addon::InstalledProvide &provide : addon.provides) {
+            if (provide.kind != QStringLiteral("whisper-model") || !hasWhisperModel(provide.root))
+                continue;
+            // The folder names the model ("whisper-large-v3-turbo"); the addon names the feature
+            // ("Auto Captions"), which would read the same for every entry in a picker.
+            QString label = QFileInfo(provide.root).fileName();
+            if (label.startsWith(QLatin1String("whisper-")))
+                label = QStringLiteral("Whisper ") + label.mid(8);
+            out.append({addon.id, label, provide.root});
+        }
+    }
+    return out;
+}
+
+QString WhisperTranscriber::preferredModel()
+{
+    return QSettings().value(QStringLiteral("whisper/model")).toString();
+}
+
+void WhisperTranscriber::setPreferredModel(const QString &addonId)
+{
+    QSettings().setValue(QStringLiteral("whisper/model"), addonId);
+}
+
+QString WhisperTranscriber::modelName() const
+{
+    return QFileInfo(d->modelDir).fileName();
+}
+
 bool WhisperTranscriber::available()
 {
     return d->ensureLoaded();
@@ -767,12 +856,17 @@ QString WhisperTranscriber::lastError() const
 QVariantList WhisperTranscriber::supportedLanguages()
 {
     QVariantList out;
-    if (!d->ensureLanguageMap())
+    // Read straight from the file rather than the loaded state: this runs on the GUI thread while
+    // a transcription may be loading or using the sessions on a worker.
+    const QString dir = resolveWhisperModelDir();
+    if (dir.isEmpty())
         return out;
+    const QHash<QString, int> languages =
+        languageMap(readJsonObject(QDir(dir).filePath(QStringLiteral("generation_config.json"))));
 
     QList<QPair<QString, QString>> entries;
-    entries.reserve(d->languageByCode.size());
-    for (auto it = d->languageByCode.constBegin(); it != d->languageByCode.constEnd(); ++it)
+    entries.reserve(languages.size());
+    for (auto it = languages.constBegin(); it != languages.constEnd(); ++it)
         entries.append({it.key(), languageDisplayName(it.key())});
 
     std::sort(entries.begin(), entries.end(),
@@ -805,17 +899,7 @@ WhisperResult WhisperTranscriber::transcribe(
 
 void WhisperTranscriber::unload()
 {
-    d->encoder.reset();
-    d->decoder.reset();
-    d->decoderPast.reset();
-    // ensureLoaded() rebuilds these; leave nothing for it to leak or append to twice.
-    if (d->tx)
-        av_tx_uninit(&d->tx);
-    av_freep(&d->fftIn);
-    av_freep(&d->fftOut);
-    d->beginSuppress.clear();
-    d->loaded = false;
-    d->loadAttempted = false;
+    d->reset();
 }
 
 WhisperResult WhisperTranscriber::transcribeSegments(
@@ -877,7 +961,7 @@ WhisperResult WhisperTranscriber::transcribeSegments(
                 result.cancelled = true;
                 return result;
             }
-            std::vector<int64_t> ids{kSotToken};
+            std::vector<int64_t> ids{d->sotToken};
             const int64_t idShape[2] = {1, 1};
             Ort::Value idTensor =
                 Ort::Value::CreateTensor<int64_t>(ort::cpuMemory(), ids.data(), ids.size(), idShape, 2);
@@ -894,7 +978,7 @@ WhisperResult WhisperTranscriber::transcribeSegments(
             const float *logits = outs[0].GetTensorMutableData<float>();
             float best = -1e30f;
             for (const int lang : d->languageTokenIds) {
-                if (lang >= 0 && lang < kVocab && logits[lang] > best) {
+                if (lang >= 0 && lang < d->vocab && logits[lang] > best) {
                     best = logits[lang];
                     languageToken = lang;
                 }
@@ -906,7 +990,7 @@ WhisperResult WhisperTranscriber::transcribeSegments(
         }
 
         // Prompt: <|sot|> <lang> <|transcribe|>  (timestamps enabled).
-        std::vector<int64_t> prompt{kSotToken, languageToken, kTranscribeToken};
+        std::vector<int64_t> prompt{d->sotToken, languageToken, d->transcribeToken};
 
         const double windowFrac = static_cast<double>(cursor) / total;
         const std::vector<int> generated = d->decodeWindow(
@@ -934,8 +1018,8 @@ WhisperResult WhisperTranscriber::transcribeSegments(
         };
 
         for (const int tok : generated) {
-            if (tok >= kTimestampBegin) {
-                const double t = (tok - kTimestampBegin) * 0.02;
+            if (tok >= d->timestampBegin) {
+                const double t = (tok - d->timestampBegin) * 0.02;
                 if (segStart < 0.0) {
                     segStart = t;
                 } else {
@@ -943,7 +1027,7 @@ WhisperResult WhisperTranscriber::transcribeSegments(
                     lastSegmentEnd = t;
                     segStart = t;
                 }
-            } else if (tok != kEosToken) {
+            } else if (tok != d->eosToken) {
                 textTokens.push_back(tok);
             }
         }

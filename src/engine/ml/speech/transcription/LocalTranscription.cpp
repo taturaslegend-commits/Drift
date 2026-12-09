@@ -135,7 +135,7 @@ LocalTranscribeResult transcribeLocal(const std::vector<float> &pcmIn, TimeUs of
 
     auto transcript = std::make_shared<Transcript>();
     transcript->language = language;
-    transcript->engine = QStringLiteral("whisper-small");
+    transcript->engine = whisper.modelName();
     transcript->createdAt = QDateTime::currentDateTimeUtc();
 
     // 3. When each word was said. Segments are batched into chunks of up to ~28 s so the aligner

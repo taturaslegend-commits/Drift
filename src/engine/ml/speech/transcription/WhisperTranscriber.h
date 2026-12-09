@@ -22,26 +22,46 @@ struct WhisperResult
     QString language;
 };
 
-// Whisper (openai/whisper-small) speech-to-text on ONNX Runtime. Lazily loads the ~750 MB
-// model set once and reuses it. All work is synchronous on the calling thread — callers run
-// it off the GUI thread (see AppController::generateSubtitlesForClip).
+// One installed "whisper-model" addon.
+struct WhisperModelInfo
+{
+    QString id;    // addon id, what preferredModel() stores
+    QString label; // "Whisper small", "Whisper large-v3-turbo"
+    QString dir;
+};
+
+// Whisper speech-to-text on ONNX Runtime (Hugging Face fp16 exports: small, large-v3-turbo, ...;
+// sizes and token ids come from the model's config files). Lazily loads the model set (0.75 to
+// 2 GB) once and reuses it until another model is picked. All work is synchronous on the calling
+// thread — callers run it off the GUI thread (see AppController::generateSubtitlesForClip).
 class WhisperTranscriber
 {
 public:
     static WhisperTranscriber &instance();
 
     // Whether the model files are on disk. Cheap — it only looks for them, where available()
-    // goes on to load three quarters of a gigabyte of ONNX sessions. Use this to report or
-    // gate on availability; use available() when about to transcribe.
+    // goes on to load up to two gigabytes of ONNX sessions. Use this to report or gate on
+    // availability; use available() when about to transcribe.
     static bool modelPresent();
+
+    // Installed Whisper model addons, in install order.
+    static QList<WhisperModelInfo> installedModels();
+    // The addon id to transcribe with (QSettings "whisper/model"). Empty, or not installed, falls
+    // back to the first model found. The next load picks a change up; a run in progress keeps
+    // the model it started with.
+    static QString preferredModel();
+    static void setPreferredModel(const QString &addonId);
+
+    // Folder name of the loaded model ("whisper-small"), recorded as a transcript's engine.
+    QString modelName() const;
 
     // Resolves the model directory and loads the sessions on first use. False if the models
     // are missing or failed to load (see lastError()).
     bool available();
     QString lastError() const;
 
-    // Languages the model can force, as [{code, label}, ...] sorted by label. Does not load
-    // the ONNX sessions — only needs generation_config.json next to the model files.
+    // Languages the chosen model can force, as [{code, label}, ...] sorted by label. Does not
+    // load the ONNX sessions — only reads generation_config.json next to the model files.
     QVariantList supportedLanguages();
 
     // pcm: 16 kHz mono float32.
@@ -58,7 +78,7 @@ public:
                                      const std::function<bool(double, const QString &)> &progress,
                                      const QString &languageCode = QString());
 
-    // Frees the sessions (~750 MB) so another model can load; the next call reloads them.
+    // Frees the sessions so another model can load; the next call reloads them.
     void unload();
 
     WhisperTranscriber(const WhisperTranscriber &) = delete;
