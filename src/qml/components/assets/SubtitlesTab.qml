@@ -93,6 +93,22 @@ Item {
             // The transcriber ships as an addon, and so does the runtime it needs; without
             // both there are no languages to list and nothing to run, so offer the download
             // in place of the controls.
+            // Which Whisper model runs, next to the language because the two are chosen together:
+            // small is fine for English, a large model for most other languages. Only shown once
+            // there is a choice; the pick is remembered for transcripts as well.
+            ThemedComboBox {
+                id: captionModelBox
+                visible: root.whisperReady && root.whisperModels.length > 1
+                width: subtitleColumn.contentWidth
+                enabled: !EditorState.subtitleGenerating
+                tooltip: qsTr("Speech recognition model. Larger models are more accurate, especially outside English, but slower.")
+                textRole: "label"
+                valueRole: "id"
+                model: root.whisperModels
+                currentIndex: root.whisperModels.findIndex(m => m.id === EditorState.preferences.whisperModel)
+                onActivated: EditorState.preferences.whisperModel = currentValue
+            }
+
             ThemedComboBox {
                 id: captionLanguageBox
                 visible: root.whisperReady
@@ -158,6 +174,17 @@ Item {
                                  : ""
                     EditorState.generateSubtitlesForSelection(lang, captionWordsBox.currentValue, emphasisBox.checked, emojiBox.checked)
                 }
+            }
+
+            ThemedButton {
+                visible: root.whisperReady && !EditorState.subtitleGenerating
+                width: subtitleColumn.contentWidth
+                text: qsTr("More speech models")
+                variant: "ghost"
+                glyph: Theme.icons.download
+                tooltip: qsTr("Speech models")
+                tooltipBody: qsTr("Download a larger model for more accurate captions, especially in languages other than English.")
+                onClicked: ShellBridge.main.openAddonManager("whisper-model")
             }
 
             Column {
@@ -233,6 +260,14 @@ Item {
     property bool whisperReady: Addons.hasKind("whisper-model")
                                 && Addons.runtimeAvailable()
     property bool runtimeReady: Addons.runtimeAvailable()
+    property var whisperModels: EditorState.preferences.whisperModels()
+
+    // Each model lists its own languages (large-v3 adds Cantonese); keep the pick if it is there.
+    function refreshLanguages(): void {
+        const code = captionLanguageBox.currentValue
+        captionLanguageBox.model = EditorState.whisperLanguages()
+        captionLanguageBox.currentIndex = Math.max(0, captionLanguageBox.indexOfValue(code))
+    }
 
     readonly property string captionClipKind: EditorState.selectedClipData.kind
     readonly property bool captionTargetReady: captionClipKind === "video"
@@ -246,6 +281,17 @@ Item {
             root.runtimeReady = Addons.runtimeAvailable()
             root.whisperReady = Addons.hasKind("whisper-model")
                                 && root.runtimeReady
+            if (kind === "whisper-model") {
+                root.whisperModels = EditorState.preferences.whisperModels()
+                root.refreshLanguages()
+            }
+        }
+    }
+
+    Connections {
+        target: EditorState.preferences
+        function onWhisperModelChanged() {
+            root.refreshLanguages()
         }
     }
 }
