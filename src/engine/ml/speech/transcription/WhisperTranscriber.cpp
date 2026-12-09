@@ -938,115 +938,124 @@ WhisperResult WhisperTranscriber::transcribeSegments(
     }
 
     int cursor = 0;
-
-    while (cursor < total) {
-        const double windowStartSec = static_cast<double>(cursor) / kSampleRate;
-        const double windowEndSec = std::min(totalSeconds, windowStartSec + 30.0);
-        const QString windowStatus =
-            QStringLiteral("Transcribing %1–%2 of %3…")
-                .arg(formatClock(windowStartSec), formatClock(windowEndSec),
-                     formatClock(totalSeconds));
-        if (!report(static_cast<double>(cursor) / total, windowStatus)) {
-            result.cancelled = true;
-            return result;
-        }
-
-        const std::vector<float> mel = d->logMel(pcm.data() + cursor, total - cursor);
-
-        Ort::Value encHidden = d->runEncoder(mel);
-
-        // Language detection on the first window only (skipped when a language is forced).
-        if (!forceLanguage && cursor == 0) {
-            if (!report(0.0, QStringLiteral("Detecting language…"))) {
+    // Every ONNX Runtime call below throws on failure (an allocation the model's activations
+    // cannot get, a kernel error). Callers run this through QtConcurrent::run and drop the
+    // future, where an escaping exception vanishes and the job never reports back.
+    try {
+        while (cursor < total) {
+            const double windowStartSec = static_cast<double>(cursor) / kSampleRate;
+            const double windowEndSec = std::min(totalSeconds, windowStartSec + 30.0);
+            const QString windowStatus =
+                QStringLiteral("Transcribing %1–%2 of %3…")
+                    .arg(formatClock(windowStartSec), formatClock(windowEndSec),
+                         formatClock(totalSeconds));
+            if (!report(static_cast<double>(cursor) / total, windowStatus)) {
                 result.cancelled = true;
                 return result;
             }
-            std::vector<int64_t> ids{d->sotToken};
-            const int64_t idShape[2] = {1, 1};
-            Ort::Value idTensor =
-                Ort::Value::CreateTensor<int64_t>(ort::cpuMemory(), ids.data(), ids.size(), idShape, 2);
-            Ort::Value encView = floatView(encHidden, ort::cpuMemory());
-            std::vector<Ort::Value> ins;
-            ins.push_back(std::move(idTensor));
-            ins.push_back(std::move(encView));
-            std::vector<const char *> inN{d->decInNames[0].c_str(), d->decInNames[1].c_str()};
-            std::vector<const char *> outN;
-            for (const auto &n : d->decOutNames)
-                outN.push_back(n.c_str());
-            auto outs = d->decoder->Run(Ort::RunOptions{nullptr}, inN.data(), ins.data(), ins.size(),
-                                        outN.data(), outN.size());
-            const float *logits = outs[0].GetTensorMutableData<float>();
-            float best = -1e30f;
-            for (const int lang : d->languageTokenIds) {
-                if (lang >= 0 && lang < d->vocab && logits[lang] > best) {
-                    best = logits[lang];
-                    languageToken = lang;
+
+            const std::vector<float> mel = d->logMel(pcm.data() + cursor, total - cursor);
+
+            Ort::Value encHidden = d->runEncoder(mel);
+
+            // Language detection on the first window only (skipped when a language is forced).
+            if (!forceLanguage && cursor == 0) {
+                if (!report(0.0, QStringLiteral("Detecting language…"))) {
+                    result.cancelled = true;
+                    return result;
+                }
+                std::vector<int64_t> ids{d->sotToken};
+                const int64_t idShape[2] = {1, 1};
+                Ort::Value idTensor =
+                    Ort::Value::CreateTensor<int64_t>(ort::cpuMemory(), ids.data(), ids.size(), idShape, 2);
+                Ort::Value encView = floatView(encHidden, ort::cpuMemory());
+                std::vector<Ort::Value> ins;
+                ins.push_back(std::move(idTensor));
+                ins.push_back(std::move(encView));
+                std::vector<const char *> inN{d->decInNames[0].c_str(), d->decInNames[1].c_str()};
+                std::vector<const char *> outN;
+                for (const auto &n : d->decOutNames)
+                    outN.push_back(n.c_str());
+                auto outs = d->decoder->Run(Ort::RunOptions{nullptr}, inN.data(), ins.data(), ins.size(),
+                                            outN.data(), outN.size());
+                const float *logits = outs[0].GetTensorMutableData<float>();
+                float best = -1e30f;
+                for (const int lang : d->languageTokenIds) {
+                    if (lang >= 0 && lang < d->vocab && logits[lang] > best) {
+                        best = logits[lang];
+                        languageToken = lang;
+                    }
+                }
+                if (!report(0.0, windowStatus)) {
+                    result.cancelled = true;
+                    return result;
                 }
             }
-            if (!report(0.0, windowStatus)) {
-                result.cancelled = true;
-                return result;
+
+            // Prompt: <|sot|> <lang> <|transcribe|>  (timestamps enabled).
+            std::vector<int64_t> prompt{d->sotToken, languageToken, d->transcribeToken};
+
+            const double windowFrac = static_cast<double>(cursor) / total;
+            const std::vector<int> generated = d->decodeWindow(
+                encHidden, prompt, [&](const QString &msg) { report(windowFrac, msg); });
+
+            // --- segment the generated tokens by timestamp pairs ---
+            double lastSegmentEnd = -1.0;
+            double segStart = -1.0;
+            std::vector<int> textTokens;
+            auto flush = [&](double end) {
+                if (segStart >= 0.0 && !textTokens.empty()) {
+                    const QString text = d->tokenizer.decode(textTokens).trimmed();
+                    const double absStart = windowStartSec + segStart;
+                    const double absEnd = windowStartSec + end;
+                    if (!text.isEmpty() && !isDegenerateTranscript(text) && absStart < totalSeconds) {
+                        SubtitleCue cue;
+                        cue.startUs = secondsToUs(absStart);
+                        cue.endUs = secondsToUs(std::min(absEnd, totalSeconds));
+                        cue.text = text;
+                        if (cue.endUs > cue.startUs)
+                            result.cues.append(cue);
+                    }
+                }
+                textTokens.clear();
+            };
+
+            for (const int tok : generated) {
+                if (tok >= d->timestampBegin) {
+                    const double t = (tok - d->timestampBegin) * 0.02;
+                    if (segStart < 0.0) {
+                        segStart = t;
+                    } else {
+                        flush(t);
+                        lastSegmentEnd = t;
+                        segStart = t;
+                    }
+                } else if (tok != d->eosToken) {
+                    textTokens.push_back(tok);
+                }
             }
+            // Do not flush trailing text without a closing timestamp. That path was promoting
+            // greedy collapse loops (e.g. "අපි අපි අපි…") into cues; openai-whisper only keeps
+            // properly closed <|start|> text <|end|> pairs.
+
+            qWarning() << "[whisper] window" << windowStartSec << "tokens" << generated.size()
+                       << "cues so far" << result.cues.size()
+                       << "langToken" << languageToken;
+
+            double advance = (lastSegmentEnd > 0.05) ? lastSegmentEnd : 30.0;
+            advance = std::min(advance, 30.0);
+            if (advance < 0.05)
+                advance = 30.0;
+            // If the window produced nothing usable, still advance so we don't stall.
+            if (generated.empty() || lastSegmentEnd < 0.05)
+                advance = std::min(30.0, std::max(1.0, totalSeconds - windowStartSec));
+            cursor += static_cast<int>(std::llround(advance * kSampleRate));
         }
-
-        // Prompt: <|sot|> <lang> <|transcribe|>  (timestamps enabled).
-        std::vector<int64_t> prompt{d->sotToken, languageToken, d->transcribeToken};
-
-        const double windowFrac = static_cast<double>(cursor) / total;
-        const std::vector<int> generated = d->decodeWindow(
-            encHidden, prompt, [&](const QString &msg) { report(windowFrac, msg); });
-
-        // --- segment the generated tokens by timestamp pairs ---
-        double lastSegmentEnd = -1.0;
-        double segStart = -1.0;
-        std::vector<int> textTokens;
-        auto flush = [&](double end) {
-            if (segStart >= 0.0 && !textTokens.empty()) {
-                const QString text = d->tokenizer.decode(textTokens).trimmed();
-                const double absStart = windowStartSec + segStart;
-                const double absEnd = windowStartSec + end;
-                if (!text.isEmpty() && !isDegenerateTranscript(text) && absStart < totalSeconds) {
-                    SubtitleCue cue;
-                    cue.startUs = secondsToUs(absStart);
-                    cue.endUs = secondsToUs(std::min(absEnd, totalSeconds));
-                    cue.text = text;
-                    if (cue.endUs > cue.startUs)
-                        result.cues.append(cue);
-                }
-            }
-            textTokens.clear();
-        };
-
-        for (const int tok : generated) {
-            if (tok >= d->timestampBegin) {
-                const double t = (tok - d->timestampBegin) * 0.02;
-                if (segStart < 0.0) {
-                    segStart = t;
-                } else {
-                    flush(t);
-                    lastSegmentEnd = t;
-                    segStart = t;
-                }
-            } else if (tok != d->eosToken) {
-                textTokens.push_back(tok);
-            }
-        }
-        // Do not flush trailing text without a closing timestamp. That path was promoting
-        // greedy collapse loops (e.g. "අපි අපි අපි…") into cues; openai-whisper only keeps
-        // properly closed <|start|> text <|end|> pairs.
-
-        qWarning() << "[whisper] window" << windowStartSec << "tokens" << generated.size()
-                   << "cues so far" << result.cues.size()
-                   << "langToken" << languageToken;
-
-        double advance = (lastSegmentEnd > 0.05) ? lastSegmentEnd : 30.0;
-        advance = std::min(advance, 30.0);
-        if (advance < 0.05)
-            advance = 30.0;
-        // If the window produced nothing usable, still advance so we don't stall.
-        if (generated.empty() || lastSegmentEnd < 0.05)
-            advance = std::min(30.0, std::max(1.0, totalSeconds - windowStartSec));
-        cursor += static_cast<int>(std::llround(advance * kSampleRate));
+    } catch (const Ort::Exception &e) {
+        result.cues.clear();
+        result.error = QStringLiteral("Speech recognition failed: ") + QString::fromUtf8(e.what());
+        qWarning() << "[whisper]" << result.error;
+        return result;
     }
 
     if (progress)
